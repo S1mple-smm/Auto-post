@@ -132,7 +132,13 @@ def safe_int(val):
     except (ValueError, TypeError):
         return None
 
-def gemini_call(parts: list, max_retries: int = 5, is_json: bool = False) -> str:
+def gemini_call(
+    parts: list,
+    max_retries: int = 5,
+    is_json: bool = False,
+    media_resolution=None,
+    thinking_level=None,
+) -> str:
     rate_limiter.wait_if_needed()
     client = genai.Client(api_key=GEMINI_KEY)
     
@@ -160,6 +166,10 @@ def gemini_call(parts: list, max_retries: int = 5, is_json: bool = False) -> str
     )
     if is_json:
         config.response_mime_type = "application/json"
+    if media_resolution is not None and hasattr(config, "media_resolution"):
+        config.media_resolution = media_resolution
+    if thinking_level is not None and hasattr(types, "ThinkingConfig"):
+        config.thinking_config = types.ThinkingConfig(thinking_level=thinking_level)
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -168,7 +178,16 @@ def gemini_call(parts: list, max_retries: int = 5, is_json: bool = False) -> str
                 contents=parts,
                 config=config
             )
-            return response.text.strip()
+            usage = getattr(response, "usage_metadata", None)
+            if usage:
+                log.info(
+                    f"Gemini tokens: prompt={usage.prompt_token_count}, "
+                    f"output={usage.candidates_token_count}, total={usage.total_token_count}"
+                )
+            text = response.text
+            if not text:
+                raise RuntimeError("Gemini returned an empty response")
+            return text.strip()
         except Exception as e:
             err = str(e)
             if ("503" in err or "429" in err) and attempt < max_retries:
@@ -180,62 +199,29 @@ def gemini_call(parts: list, max_retries: int = 5, is_json: bool = False) -> str
     raise RuntimeError("Exhausted Gemini retries")
 
 def ai_group_images(image_paths: list) -> tuple:
-    """Returns (grouped_lists, error_message). Uses highly structured JSON roles for exact sorting."""
+    """Returns (grouped_lists, categories, error_message). Uses compact JSON roles and low media resolution to minimize tokens."""
     parts = []
     for i, path in enumerate(image_paths):
-        parts.append(types.Part.from_text(text=f"Image Index: {i}"))
-        parts.append(types.Part.from_bytes(data=load_image_bytes(path), mime_type="image/jpeg"))
-        
-    prompt = """
-    You are an expert sportswear authenticator. Group the provided images by EXACT physical product.
+        parts.append(types.Part.from_text(text=f"{i}"))
+        parts.append(types.Part.from_bytes(data=load_image_bytes(path, max_size=(384, 384)), mime_type="image/jpeg"))
 
-    CRITICAL INSTRUCTION: You are receiving many images, but there are only a FEW distinct products. DO NOT put every image in its own group! Combine all angles, renders, and photos of the exact same item into ONE group.
-
-    GROUPING RULES:
-    1. DIFFERENT MODELS = DIFFERENT GROUPS.
-    2. DIFFERENT BASE COLORS = DIFFERENT GROUPS.
-    3. DIFFERENT LOGO/ACCENT COLORS = DIFFERENT GROUPS (e.g., beige boot with GREEN logo is different from beige boot with GOLD logo).
-    4. BOOT COLLAR: A boot WITH an ankle sock is a completely different product from a boot WITHOUT a sock.
-
-    IMAGE CATEGORIZATION (Assign every index to EXACTLY ONE field):
-    - "product_type": "boots" or "jersey"
-    - "infographics": [indices of images with text, specs, Russian words, grass icons, or collages]
-    - "render_front": index of front 3D render (white background, no text). null if none.
-    - "render_back": index of back/side 3D render. null if none.
-    - "photo_front": index of real photo front view (on person or clean profile). null if none.
-    - "photo_back": index of real photo back/heel view. null if none.
-    - "photo_bottom_sole": index of bottom spikes/sole. null if none.
-    - "photo_closeups": [indices of zoomed-in details like texture, logo, laces]
-    - "photo_flatlays": [indices of item laid flat on floor/table]
-
-    For each group, provide "model_analysis" describing base color, logo color, sole, and collar type.
-
-    EVERY SINGLE IMAGE INDEX MUST APPEAR EXACTLY ONCE. ALL INDICES MUST BE INTEGERS, NOT STRINGS.
-    Return ONLY a valid JSON array of objects.
-
-    EXAMPLE FORMAT:
-    [
-      {
-        "model_analysis": "Beige Phantom, no sock, green swoosh",
-        "product_type": "boots",
-        "infographics": [0, 5],
-        "render_front": 1,
-        "render_back": 2,
-        "photo_front": null,
-        "photo_back": null,
-        "photo_bottom_sole": 3,
-        "photo_closeups": [4],
-        "photo_flatlays": []
-      }
-    ]
-    """
+    prompt = (
+        "Group sportswear images by exact physical product (combine all angles/renders of the same item). "
+        "Split if different model, base color, logo/accent color, or boot collar (sock vs no sock).\n"
+        "Return ONLY a JSON array. Each image index MUST appear exactly once as an integer:\n"
+        '[{"t":"boots"|"jersey"|"other","i":[infographics/text/collages],"rf":render_front|null,'
+        '"rb":render_back|null,"pf":photo_front|null,"pb":photo_back|null,'
+        '"ps":bottom_sole|null,"pc":[closeups],"fl":[flatlays]}]'
+    )
     parts.append(types.Part.from_text(text=prompt))
-    
-    log.info(f"Sending {len(image_paths)} images to Gemini for structural clustering...")
+
+    log.info(f"Sending {len(image_paths)} images to Gemini for structural clustering (LOW res)...")
     error_msg = None
-    
+    low_res = getattr(getattr(types, "MediaResolution", None), "MEDIA_RESOLUTION_LOW", None)
+    min_think = getattr(getattr(types, "ThinkingLevel", None), "MINIMAL", None)
+
     try:
-        raw = gemini_call(parts, is_json=True)
+        raw = gemini_call(parts, is_json=True, media_resolution=low_res, thinking_level=min_think)
         start = raw.find('[')
         end = raw.rfind(']')
         if start != -1 and end != -1:
@@ -244,24 +230,27 @@ def ai_group_images(image_paths: list) -> tuple:
     except Exception as e:
         log.warning(f"Clustering failed ({type(e).__name__}: {e}).")
         error_msg = f"AI Grouping Failed: {e}"
-        return [[p] for p in image_paths], error_msg
-        
+        return [[p] for p in image_paths], [None] * len(image_paths), error_msg
+
     result = []
+    categories = []
     seen_indices = set()
     for group in structured_groups:
-        ptype = group.get("product_type", "jersey").lower()
-        
+        ptype = str(group.get("t", "jersey")).lower().strip()
+        if ptype not in ("boots", "jersey", "other"):
+            ptype = "jersey"
+
         # Safely convert AI outputs
-        front_r = safe_int(group.get("render_front"))
-        back_r = safe_int(group.get("render_back"))
-        front_p = safe_int(group.get("photo_front"))
-        back_p = safe_int(group.get("photo_back"))
-        bottom_p = safe_int(group.get("photo_bottom_sole"))
-        
-        raw_info = group.get("infographics", [])
-        raw_close = group.get("photo_closeups", [])
-        raw_flat = group.get("photo_flatlays", [])
-        
+        front_r = safe_int(group.get("rf"))
+        back_r = safe_int(group.get("rb"))
+        front_p = safe_int(group.get("pf"))
+        back_p = safe_int(group.get("pb"))
+        bottom_p = safe_int(group.get("ps"))
+
+        raw_info = group.get("i", [])
+        raw_close = group.get("pc", [])
+        raw_flat = group.get("fl", [])
+
         infos = [safe_int(x) for x in (raw_info if isinstance(raw_info, list) else []) if safe_int(x) is not None]
         closeups = [safe_int(x) for x in (raw_close if isinstance(raw_close, list) else []) if safe_int(x) is not None]
         flatlays = [safe_int(x) for x in (raw_flat if isinstance(raw_flat, list) else []) if safe_int(x) is not None]
@@ -301,28 +290,32 @@ def ai_group_images(image_paths: list) -> tuple:
             for i in flatlays: add_to_group(i)
             for i in infos: add_to_group(i)
             for i in all_mentioned: add_to_group(i) # catch-all for any stragglers
-            
+
         # Strictly discard anything over MAX_ALBUM_SIZE (10)
         if current_group_paths:
             result.append(current_group_paths[:MAX_ALBUM_SIZE])
+            categories.append(ptype)
 
     # Failsafe: if the AI forgot any images, put them in their own groups
     missing = [i for i in range(len(image_paths)) if i not in seen_indices]
     if missing:
         for idx in missing:
             result.append([image_paths[idx]])
+            categories.append(None)
 
-    return result or [[p] for p in image_paths], error_msg
+    if not result:
+        return [[p] for p in image_paths], [None] * len(image_paths), error_msg
+    return result, categories, error_msg
 
 def detect_product_category(image_paths: list) -> str:
     parts = []
-    for path in image_paths[:3]:
-        parts.append(types.Part.from_bytes(data=load_image_bytes(path), mime_type="image/jpeg"))
-    parts.append(types.Part.from_text(text="""
-Reply with ONLY one word: "jersey" if it's a shirt/kit, "boots" if it's footwear, or "other" if accessory.
-"""))
+    for path in image_paths[:2]:
+        parts.append(types.Part.from_bytes(data=load_image_bytes(path, max_size=(384, 384)), mime_type="image/jpeg"))
+    parts.append(types.Part.from_text(text='Reply with one word: "jersey", "boots", or "other".'))
+    low_res = getattr(getattr(types, "MediaResolution", None), "MEDIA_RESOLUTION_LOW", None)
+    min_think = getattr(getattr(types, "ThinkingLevel", None), "MINIMAL", None)
     try:
-        raw = gemini_call(parts).strip().lower()
+        raw = gemini_call(parts, media_resolution=low_res, thinking_level=min_think).strip().lower()
         raw = re.sub(r'[^a-z]', '', raw)
         if raw in ("jersey", "boots", "other"):
             return raw
@@ -419,9 +412,10 @@ def build_caption_prompt(cfg: dict, category: str, tmpl_text: str = "") -> str:
             f"- Output ONLY the post text, no markdown, no backticks"
         )
 
-def generate_description(image_paths: list, cfg: dict, tmpl_text: str = "") -> str:
-    category = detect_product_category(image_paths)
-    log.info(f"  Detected category: {category}")
+def generate_description(image_paths: list, cfg: dict, tmpl_text: str = "", category: str = None) -> str:
+    if category not in ("jersey", "boots", "other"):
+        category = detect_product_category(image_paths)
+    log.info(f"  Product category: {category}")
     parts = []
     for path in image_paths[:4]:
         parts.append(types.Part.from_bytes(data=load_image_bytes(path), mime_type="image/jpeg"))
@@ -434,10 +428,21 @@ async def post_album_to_channel(bot, image_paths: list, caption: str):
     import aiohttp as _aio
     import html as _html
     base = f"https://api.telegram.org/bot{BOT_TOKEN}"
-    safe_caption = _html.escape(caption, quote=False) if caption else caption
+    mime_map = {".png": "image/png", ".webp": "image/webp"}
+
+    safe_caption = ""
+    if caption:
+        raw_cap = caption
+        safe_caption = _html.escape(raw_cap, quote=False)
+        if len(safe_caption) > 1024:
+            log.warning(f"Caption length ({len(safe_caption)}) exceeds Telegram's 1024-char limit; truncating.")
+            while len(_html.escape(raw_cap, quote=False)) > 1021 and raw_cap:
+                raw_cap = raw_cap[:-1]
+            safe_caption = _html.escape(raw_cap, quote=False) + "…"
 
     if len(image_paths) == 1:
         path = image_paths[0]
+        ctype = mime_map.get(Path(path).suffix.lower(), "image/jpeg")
         try:
             with open(path, "rb") as f:
                 async with _aio.ClientSession() as session:
@@ -446,38 +451,45 @@ async def post_album_to_channel(bot, image_paths: list, caption: str):
                     if safe_caption:
                         form.add_field("caption", safe_caption)
                         form.add_field("parse_mode", "HTML")
-                    form.add_field("photo", f, filename=Path(path).name, content_type="image/jpeg")
+                    form.add_field("photo", f, filename=Path(path).name, content_type=ctype)
                     async with session.post(f"{base}/sendPhoto", data=form) as resp:
                         result = await resp.json()
                         if result.get("ok"): return True, ""
-                        return False, result.get("description", "Telegram API error")
+                        err = result.get("description", "Telegram API error")
+                        log.error(f"sendPhoto failed: {err}")
+                        return False, err
         except Exception as e:
+            log.exception(f"sendPhoto exception: {e}")
             return False, f"{type(e).__name__}: {e}"
 
     media = []
     files = {}
 
-    for i, path in enumerate(image_paths):
-        field = f"photo{i}"
-        files[field] = open(path, "rb")
-        entry = {"type": "photo", "media": f"attach://{field}"}
-        if i == 0:
-            entry["caption"]    = safe_caption
-            entry["parse_mode"] = "HTML"
-        media.append(entry)
-
     try:
+        for i, path in enumerate(image_paths):
+            field = f"photo{i}"
+            files[field] = open(path, "rb")
+            entry = {"type": "photo", "media": f"attach://{field}"}
+            if i == 0 and safe_caption:
+                entry["caption"]    = safe_caption
+                entry["parse_mode"] = "HTML"
+            media.append(entry)
+
         async with _aio.ClientSession() as session:
             form = _aio.FormData()
             form.add_field("chat_id", str(CHANNEL_ID))
             form.add_field("media",   json.dumps(media))
             for field, fobj in files.items():
-                form.add_field(field, fobj, filename=Path(fobj.name).name, content_type="image/jpeg")
+                ctype = mime_map.get(Path(fobj.name).suffix.lower(), "image/jpeg")
+                form.add_field(field, fobj, filename=Path(fobj.name).name, content_type=ctype)
             async with session.post(f"{base}/sendMediaGroup", data=form) as resp:
                 result = await resp.json()
                 if result.get("ok"): return True, ""
-                return False, result.get("description", "Telegram API error")
+                err = result.get("description", "Telegram API error")
+                log.error(f"sendMediaGroup failed: {err}")
+                return False, err
     except Exception as e:
+        log.exception(f"sendMediaGroup exception: {e}")
         return False, f"{type(e).__name__}: {e}"
     finally:
         for fobj in files.values():
@@ -571,7 +583,7 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         all_images = extract_all_images(zip_path, tmpdir)
         loop = asyncio.get_event_loop()
-        groups, ai_error = await loop.run_in_executor(None, ai_group_images, all_images)
+        groups, categories, ai_error = await loop.run_in_executor(None, ai_group_images, all_images)
 
         if ai_error:
             await update.message.reply_text(f"⚠️ **AI Grouping Notice:**\n`{ai_error}`", parse_mode=ParseMode.MARKDOWN)
@@ -580,13 +592,18 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         templates = load_templates()
 
         batch_key = f"{update.effective_chat.id}_{update.message.message_id}"
+        template_names = list(templates.keys())
         buttons = [[InlineKeyboardButton("🚫 No template — post as is", callback_data=f"batchtmpl::__none__::{batch_key}")]]
-        for name in templates.keys():
-            buttons.append([InlineKeyboardButton(f"📋 {name}", callback_data=f"batchtmpl::{name}::{batch_key}")])
+        for idx, name in enumerate(template_names):
+            buttons.append([InlineKeyboardButton(f"📋 {name}", callback_data=f"batchtmpl::{idx}::{batch_key}")])
         keyboard = InlineKeyboardMarkup(buttons)
 
         event = asyncio.Event()
-        ctx.bot_data.setdefault("pending_batches", {})[batch_key] = {"event": event, "template": None}
+        ctx.bot_data.setdefault("pending_batches", {})[batch_key] = {
+            "event": event,
+            "template": None,
+            "template_names": template_names,
+        }
 
         await status_msg.edit_text(
             f"📦 *{escape_md(doc.file_name)}*\n🖼 Found *{total} product(s)*\n\nChoose a template style:",
@@ -599,11 +616,14 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         posted, failed, error_details = 0, 0, []
 
-        for i, images in enumerate(groups, 1):
+        for i, (images, category) in enumerate(zip(groups, categories), 1):
             try:
-                await status_msg.edit_text(f"⏳ Processing product *{i}/{total}*…", parse_mode=ParseMode.MARKDOWN)
-                
-                caption = await loop.run_in_executor(None, generate_description, images, cfg, tmpl_text)
+                try:
+                    await status_msg.edit_text(f"⏳ Processing product *{i}/{total}*…", parse_mode=ParseMode.MARKDOWN)
+                except Exception as edit_err:
+                    log.warning(f"Failed to update status message for product {i}: {edit_err}")
+
+                caption = await loop.run_in_executor(None, generate_description, images, cfg, tmpl_text, category)
 
                 ok_all, post_errors = True, []
                 for chunk_start in range(0, len(images), MAX_ALBUM_SIZE):
@@ -622,14 +642,20 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 if i < total: await asyncio.sleep(12)
             except Exception as e:
                 failed += 1
-                log.exception(f"Unexpected error on product {i}: {e}")
+                err_text = f"{type(e).__name__}: {e}"
+                error_details.append(f"Product {i}: {err_text}")
+                log.exception(f"Unexpected error on product {i}: {err_text}")
 
         report = f"✅ *Done!*\n\n📮 Posted: *{posted}*\n❌ Failed: *{failed}*"
         await status_msg.edit_text(report, parse_mode=ParseMode.MARKDOWN)
-        if error_details: await update.message.reply_text("🔍 Errors:\n" + "\n".join(error_details))
+        if error_details:
+            err_body = "🔍 Errors:\n" + "\n".join(error_details)
+            await update.message.reply_text(err_body[:4000])
 
     except Exception as e:
-        await status_msg.edit_text(f"❌ Error:\n<code>{e}</code>", parse_mode=ParseMode.HTML)
+        import html as _html
+        log.exception(f"Batch processing failed: {e}")
+        await status_msg.edit_text(f"❌ Error:\n<code>{_html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -638,12 +664,29 @@ async def handle_template_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     await query.answer()
     if not is_allowed(query.from_user.id): return
     try:
-        _, tmpl_name, batch_key = query.data.split("::", 2)
+        _, tmpl_token, batch_key = query.data.split("::", 2)
     except ValueError: return
 
     pending = ctx.bot_data.get("pending_batches", {}).get(batch_key)
-    if not pending: return
-    pending["template"] = tmpl_name
+    if not pending:
+        log.warning(f"Template choice received for missing/expired batch: {batch_key}")
+        try:
+            await query.edit_message_text("⚠️ This batch expired (the bot may have restarted). Please resend the ZIP file.")
+        except Exception:
+            pass
+        return
+
+    if tmpl_token == "__none__":
+        pending["template"] = "__none__"
+    else:
+        template_names = pending.get("template_names", [])
+        idx = safe_int(tmpl_token)
+        if idx is None or not (0 <= idx < len(template_names)):
+            log.warning(f"Invalid template index '{tmpl_token}' for batch {batch_key}")
+            pending["template"] = "__none__"
+        else:
+            pending["template"] = template_names[idx]
+
     pending.get("event").set()
 
 # ── Main ───────────────────────────────────────────────────────────────────────
