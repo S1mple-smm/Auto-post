@@ -199,29 +199,40 @@ def gemini_call(
     raise RuntimeError("Exhausted Gemini retries")
 
 def ai_group_images(image_paths: list) -> tuple:
-    """Returns (grouped_lists, categories, error_message). Uses compact JSON roles and low media resolution to minimize tokens."""
+    """Returns (grouped_lists, categories, error_message). Uses compact JSON roles and medium media resolution to balance accuracy and token cost."""
     parts = []
     for i, path in enumerate(image_paths):
         parts.append(types.Part.from_text(text=f"{i}"))
-        parts.append(types.Part.from_bytes(data=load_image_bytes(path, max_size=(384, 384)), mime_type="image/jpeg"))
+        parts.append(types.Part.from_bytes(data=load_image_bytes(path, max_size=(512, 512)), mime_type="image/jpeg"))
 
     prompt = (
-        "Group sportswear images by exact physical product (combine all angles/renders of the same item). "
-        "Split if different model, base color, logo/accent color, or boot collar (sock vs no sock).\n"
-        "Return ONLY a JSON array. Each image index MUST appear exactly once as an integer:\n"
-        '[{"t":"boots"|"jersey"|"other","i":[infographics/text/collages],"rf":render_front|null,'
-        '"rb":render_back|null,"pf":photo_front|null,"pb":photo_back|null,'
-        '"ps":bottom_sole|null,"pc":[closeups],"fl":[flatlays]}]'
+        "Group sportswear images (jerseys, tracksuits, boots, accessories) by EXACT physical product.\n"
+        "RULES — NEVER merge two different products into one group:\n"
+        "- Different TEAM / CLUB / COUNTRY / CREST = DIFFERENT group.\n"
+        "- Different SPONSOR, LOGO, or BASE/ACCENT/SLEEVE COLOR = DIFFERENT group.\n"
+        "- Different MODEL or BOOT COLLAR (sock vs no sock) = DIFFERENT group.\n"
+        "- Combine all angles of the SAME exact product into ONE group.\n"
+        "ROLE FIELDS (each image index MUST appear EXACTLY ONCE as an integer):\n"
+        '- "t": "boots" | "jersey" (use "jersey" for shirts/kits/tracksuits) | "other"\n'
+        '- "rf": FULL front view (hanging/mannequin/3D render, no text), or null\n'
+        '- "rb": FULL back view (hanging/mannequin/3D render, no text), or null\n'
+        '- "pf": FULL real photo front view (on person/profile), or null\n'
+        '- "pb": FULL real photo back/heel view, or null\n'
+        '- "ps": bottom spikes/sole (boots), or null\n'
+        '- "pc": [zoomed-in CLOSEUPS of chest, crest, logo, texture, collar, laces — NEVER put closeups in rf/rb/pf/pb]\n'
+        '- "fl": [flatlay photos laid on floor/table]\n'
+        '- "i": [infographics with text, specs, Russian words, grass icons, or collages]\n'
+        'Return ONLY a JSON array: [{"t":...,"i":[],"rf":null,"rb":null,"pf":null,"pb":null,"ps":null,"pc":[],"fl":[]}]'
     )
     parts.append(types.Part.from_text(text=prompt))
 
-    log.info(f"Sending {len(image_paths)} images to Gemini for structural clustering (LOW res)...")
+    log.info(f"Sending {len(image_paths)} images to Gemini for structural clustering (MEDIUM res)...")
     error_msg = None
-    low_res = getattr(getattr(types, "MediaResolution", None), "MEDIA_RESOLUTION_LOW", None)
-    min_think = getattr(getattr(types, "ThinkingLevel", None), "MINIMAL", None)
+    med_res = getattr(getattr(types, "MediaResolution", None), "MEDIA_RESOLUTION_MEDIUM", None)
+    low_think = getattr(getattr(types, "ThinkingLevel", None), "LOW", None)
 
     try:
-        raw = gemini_call(parts, is_json=True, media_resolution=low_res, thinking_level=min_think)
+        raw = gemini_call(parts, is_json=True, media_resolution=med_res, thinking_level=low_think)
         start = raw.find('[')
         end = raw.rfind(']')
         if start != -1 and end != -1:
@@ -255,16 +266,17 @@ def ai_group_images(image_paths: list) -> tuple:
         closeups = [safe_int(x) for x in (raw_close if isinstance(raw_close, list) else []) if safe_int(x) is not None]
         flatlays = [safe_int(x) for x in (raw_flat if isinstance(raw_flat, list) else []) if safe_int(x) is not None]
 
-        # Gather all mentioned indices so we don't lose any
+        # Gather all mentioned indices (deduplicated across groups so an image isn't duplicated)
         all_mentioned = []
         for idx in [front_r, back_r, front_p, back_p, bottom_p] + infos + closeups + flatlays:
-            if idx is not None:
+            if idx is not None and 0 <= idx < len(image_paths) and idx not in seen_indices:
                 all_mentioned.append(idx)
                 seen_indices.add(idx)
 
+        allowed = set(all_mentioned)
         current_group_paths = []
         def add_to_group(idx):
-            if idx is not None and 0 <= idx < len(image_paths) and image_paths[idx] not in current_group_paths:
+            if idx is not None and idx in allowed and image_paths[idx] not in current_group_paths:
                 current_group_paths.append(image_paths[idx])
 
         # === THE EXACT SORTING LOGIC REQUESTED ===
