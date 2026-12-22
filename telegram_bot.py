@@ -573,6 +573,7 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tmpdir = f"/tmp/poster_{update.message.message_id}"
     os.makedirs(tmpdir, exist_ok=True)
     zip_path = os.path.join(tmpdir, doc.file_name)
+    handed_off = False
 
     try:
         await telethon_client.start(bot_token=BOT_TOKEN)
@@ -582,7 +583,7 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await status_msg.edit_text(f"🤖 Analyzing photos and grouping...", parse_mode=ParseMode.MARKDOWN)
 
         all_images = extract_all_images(zip_path, tmpdir)
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         groups, categories, ai_error = await loop.run_in_executor(None, ai_group_images, all_images)
 
         if ai_error:
@@ -598,28 +599,103 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             buttons.append([InlineKeyboardButton(f"📋 {name}", callback_data=f"batchtmpl::{idx}::{batch_key}")])
         keyboard = InlineKeyboardMarkup(buttons)
 
-        event = asyncio.Event()
         ctx.bot_data.setdefault("pending_batches", {})[batch_key] = {
-            "event": event,
-            "template": None,
+            "tmpdir": tmpdir,
+            "groups": groups,
+            "categories": categories,
+            "cfg": cfg,
+            "templates": templates,
             "template_names": template_names,
+            "status_msg": status_msg,
+            "reply_chat_id": update.effective_chat.id,
+            "reply_message_id": update.message.message_id,
         }
 
         await status_msg.edit_text(
             f"📦 *{escape_md(doc.file_name)}*\n🖼 Found *{total} product(s)*\n\nChoose a template style:",
             parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+        handed_off = True
+        log.info(f"Batch {batch_key} ready ({total} product(s)), waiting for template click.")
 
-        await event.wait()
-        chosen = ctx.bot_data["pending_batches"].pop(batch_key, {})
-        tmpl_name = chosen.get("template") or "__none__"
-        tmpl_text = templates.get(tmpl_name, "") if tmpl_name != "__none__" else ""
+    except Exception as e:
+        import html as _html
+        log.exception(f"Batch preparation failed: {e}")
+        await status_msg.edit_text(f"❌ Error:\n<code>{_html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
+    finally:
+        if not handed_off:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
-        posted, failed, error_details = 0, 0, []
+async def handle_template_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    log.info(f"Template callback received: data={query.data!r} user={user_id}")
 
+    if not is_allowed(user_id):
+        log.warning(f"Unauthorized template callback from user {user_id}")
+        await query.answer("⛔ You are not allowed to use this bot.", show_alert=True)
+        return
+
+    try:
+        _, tmpl_token, batch_key = query.data.split("::", 2)
+    except ValueError:
+        await query.answer("Invalid button data.", show_alert=True)
+        return
+
+    pending = ctx.bot_data.get("pending_batches", {}).pop(batch_key, None)
+    if not pending:
+        log.warning(f"Template choice received for missing/expired batch: {batch_key}")
+        await query.answer("Batch expired", show_alert=True)
+        try:
+            await query.edit_message_text("⚠️ This batch expired (the bot may have restarted). Please resend the ZIP file.")
+        except Exception:
+            pass
+        return
+
+    await query.answer("Starting…")
+
+    templates = pending["templates"]
+    if tmpl_token == "__none__":
+        tmpl_name = "__none__"
+        tmpl_label = "No template"
+        tmpl_text = ""
+    else:
+        template_names = pending.get("template_names", [])
+        idx = safe_int(tmpl_token)
+        if idx is None or not (0 <= idx < len(template_names)):
+            log.warning(f"Invalid template index '{tmpl_token}' for batch {batch_key}")
+            tmpl_name = "__none__"
+            tmpl_label = "No template"
+            tmpl_text = ""
+        else:
+            tmpl_name = template_names[idx]
+            tmpl_label = tmpl_name
+            tmpl_text = templates.get(tmpl_name, "")
+
+    tmpdir = pending["tmpdir"]
+    groups = pending["groups"]
+    categories = pending["categories"]
+    cfg = pending["cfg"]
+    reply_chat_id = pending["reply_chat_id"]
+    reply_message_id = pending["reply_message_id"]
+    total = len(groups)
+
+    log.info(f"Processing batch {batch_key}: {total} product(s), template={tmpl_label!r}")
+    try:
+        await query.edit_message_text(
+            f"⏳ Selected: *{escape_md(tmpl_label)}*\nStarting *{total} product(s)*…",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except Exception as edit_err:
+        log.warning(f"Failed to acknowledge template choice in message: {edit_err}")
+
+    loop = asyncio.get_running_loop()
+    posted, failed, error_details = 0, 0, []
+
+    try:
         for i, (images, category) in enumerate(zip(groups, categories), 1):
             try:
                 try:
-                    await status_msg.edit_text(f"⏳ Processing product *{i}/{total}*…", parse_mode=ParseMode.MARKDOWN)
+                    await query.edit_message_text(f"⏳ Processing product *{i}/{total}*…", parse_mode=ParseMode.MARKDOWN)
                 except Exception as edit_err:
                     log.warning(f"Failed to update status message for product {i}: {edit_err}")
 
@@ -647,47 +723,26 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 log.exception(f"Unexpected error on product {i}: {err_text}")
 
         report = f"✅ *Done!*\n\n📮 Posted: *{posted}*\n❌ Failed: *{failed}*"
-        await status_msg.edit_text(report, parse_mode=ParseMode.MARKDOWN)
+        await query.edit_message_text(report, parse_mode=ParseMode.MARKDOWN)
         if error_details:
             err_body = "🔍 Errors:\n" + "\n".join(error_details)
-            await update.message.reply_text(err_body[:4000])
-
+            await ctx.bot.send_message(
+                chat_id=reply_chat_id,
+                reply_to_message_id=reply_message_id,
+                text=err_body[:4000],
+            )
     except Exception as e:
         import html as _html
-        log.exception(f"Batch processing failed: {e}")
-        await status_msg.edit_text(f"❌ Error:\n<code>{_html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
+        log.exception(f"Batch posting failed for {batch_key}: {e}")
+        try:
+            await query.edit_message_text(f"❌ Error:\n<code>{_html.escape(str(e))}</code>", parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
-async def handle_template_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if not is_allowed(query.from_user.id): return
-    try:
-        _, tmpl_token, batch_key = query.data.split("::", 2)
-    except ValueError: return
-
-    pending = ctx.bot_data.get("pending_batches", {}).get(batch_key)
-    if not pending:
-        log.warning(f"Template choice received for missing/expired batch: {batch_key}")
-        try:
-            await query.edit_message_text("⚠️ This batch expired (the bot may have restarted). Please resend the ZIP file.")
-        except Exception:
-            pass
-        return
-
-    if tmpl_token == "__none__":
-        pending["template"] = "__none__"
-    else:
-        template_names = pending.get("template_names", [])
-        idx = safe_int(tmpl_token)
-        if idx is None or not (0 <= idx < len(template_names)):
-            log.warning(f"Invalid template index '{tmpl_token}' for batch {batch_key}")
-            pending["template"] = "__none__"
-        else:
-            pending["template"] = template_names[idx]
-
-    pending.get("event").set()
+async def error_handler(update: object, ctx: ContextTypes.DEFAULT_TYPE):
+    log.exception(f"Unhandled error while processing update {update}: {ctx.error}", exc_info=ctx.error)
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 def main():
@@ -700,8 +755,9 @@ def main():
     app.add_handler(CommandHandler("deltemplate", cmd_deltemplate))
     app.add_handler(CallbackQueryHandler(handle_template_choice, pattern=r"^batchtmpl::"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_zip))
+    app.add_error_handler(error_handler)
     log.info("Bot is running. Send a ZIP file to start.")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
