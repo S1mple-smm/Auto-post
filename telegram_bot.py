@@ -8,7 +8,7 @@ Telegram ZIP Bot
 - Applies custom user-selected description templates
 """
 
-import os, sys, json, asyncio, zipfile, shutil, io, time, logging, re
+import os, sys, json, asyncio, zipfile, shutil, io, time, logging, re, base64, itertools
 from pathlib import Path
 from telegram import Update
 from telegram.ext import ContextTypes
@@ -198,139 +198,505 @@ def gemini_call(
                 raise
     raise RuntimeError("Exhausted Gemini retries")
 
-def ai_group_images(image_paths: list) -> tuple:
-    """Returns (grouped_lists, categories, error_message). Uses compact JSON roles and medium media resolution to balance accuracy and token cost."""
-    parts = []
-    for i, path in enumerate(image_paths):
-        parts.append(types.Part.from_text(text=f"{i}"))
-        parts.append(types.Part.from_bytes(data=load_image_bytes(path, max_size=(512, 512)), mime_type="image/jpeg"))
+# ── Gemini Decisions API (gemini-decision-2) image sorting ─────────────────────
+DECISION_MODEL           = "gemini-decision-2"
+SORT_SMALL_LIMIT         = 12
+SORT_CLASSIFY_BATCH      = 12
+SORT_CHUNK_SIZE          = 10
+SORT_ANCHOR_MAX_IMAGES   = 10
+SORT_ANCHOR_MAX_PAIRS    = 40
+SORT_TOP1_CONF_THRESHOLD = 0.72
+SORT_TOP2_PROB_THRESHOLD = 0.14
+TRICKY_SHOT_TYPES        = {"detail_closeup", "packaging", "lifestyle"}
 
-    prompt = (
-        "Group sportswear images (jerseys, tracksuits, boots, accessories) by EXACT physical product.\n"
-        "RULES — NEVER merge two different products into one group:\n"
-        "- Different TEAM / CLUB / COUNTRY / CREST = DIFFERENT group.\n"
-        "- Different SPONSOR, LOGO, or BASE/ACCENT/SLEEVE COLOR = DIFFERENT group.\n"
-        "- Different MODEL or BOOT COLLAR (sock vs no sock) = DIFFERENT group.\n"
-        "- Combine all angles of the SAME exact product into ONE group.\n"
-        "ROLE FIELDS (each image index MUST appear EXACTLY ONCE as an integer):\n"
-        '- "t": "boots" | "jersey" (use "jersey" for shirts/kits/tracksuits) | "other"\n'
-        '- "rf": FULL front view (hanging/mannequin/3D render, no text), or null\n'
-        '- "rb": FULL back view (hanging/mannequin/3D render, no text), or null\n'
-        '- "pf": FULL real photo front view (on person/profile), or null\n'
-        '- "pb": FULL real photo back/heel view, or null\n'
-        '- "ps": bottom spikes/sole (boots), or null\n'
-        '- "pc": [zoomed-in CLOSEUPS of chest, crest, logo, texture, collar, laces — NEVER put closeups in rf/rb/pf/pb]\n'
-        '- "fl": [flatlay photos laid on floor/table]\n'
-        '- "i": [infographics with text, specs, Russian words, grass icons, or collages]\n'
-        'Return ONLY a JSON array: [{"t":...,"i":[],"rf":null,"rb":null,"pf":null,"pb":null,"ps":null,"pc":[],"fl":[]}]'
+PRODUCT_CATEGORIES = {
+    "footwear_shoes":    "Footwear & Shoes (boots, cleats, sneakers, sandals, footwear).",
+    "apparel_clothing":  "Apparel & Clothing (jerseys, shirts, kits, shorts, tracksuits, jackets, clothing).",
+    "bags_accessories":  "Bags & Accessories (bags, backpacks, caps, gloves, socks, scarves, sports accessories).",
+    "electronics_audio": "Electronics & Audio (headphones, earbuds, speakers, gadgets, electronics).",
+    "drinkware_bottles": "Drinkware & Bottles (water bottles, mugs, flasks, cups, drinkware).",
+    "watches_jewelry":   "Watches & Jewelry (watches, rings, bracelets, necklaces, jewelry).",
+    "home_kitchen":      "Home & Kitchen (home goods, decor, kitchenware, towels, bedding).",
+    "beauty_skincare":   "Beauty & Skincare (cosmetics, skincare, perfume, grooming products).",
+    "packaging_labels":  "Packaging & Labels (boxes, tags, labels, infographics, size charts, spec sheets).",
+    "other":             "Other (anything outside the above categories).",
+}
+
+SHOT_TYPES = {
+    "front_hero":     "Front / Hero (full front product view, main render, or mannequin/hanger front).",
+    "detail_closeup": "Detail / Close-up (zoomed-in texture, crest, logo, stitching, laces, collar, hardware).",
+    "side_back":      "Side / Back (full side profile, back view, heel view, or bottom sole).",
+    "packaging":      "Packaging (box, tag, label, spec sheet, or infographic with text).",
+    "lifestyle":      "Lifestyle (worn on a person, in action, or staged in a real-world scene).",
+    "other":          "Other (flatlay or anything outside the above shot types).",
+}
+
+SHOT_ORDER_APPAREL = {
+    "front_hero": 0, "side_back": 1, "detail_closeup": 2,
+    "lifestyle": 3, "other": 4, "packaging": 5,
+}
+SHOT_ORDER_BOOTS = {
+    "packaging": 0, "front_hero": 1, "side_back": 2,
+    "detail_closeup": 3, "lifestyle": 4, "other": 5,
+}
+ANCHOR_PRIORITY = {
+    "front_hero": 0, "side_back": 1, "lifestyle": 2,
+    "other": 3, "detail_closeup": 4, "packaging": 5,
+}
+
+MATCH_POLICIES = {
+    "exact_item_and_color": (
+        "Both design identity (shape, logo/crest, text, stitching, hardware) AND primary/secondary colors MUST match. "
+        "Different colorways (home vs. away, black vs. white, red vs. blue) are explicitly DIFFERENT products."
+    ),
+    "same_base_model": (
+        "Match brand, design, silhouette, logo, or model while ignoring camera angles, close-ups, "
+        "lighting, packaging, and colorway differences."
+    ),
+    "product_family": (
+        "Group items from the same brand, team, or collection across colors, sizes, angles, and companion views."
+    ),
+}
+
+SIMILARITY_LEVELS = [
+    "Unrelated products",
+    "Same department, different product type",
+    "Same product/team/design, different color or model",
+    "Same product and same color (different angle, lighting, close-up, or box)",
+    "Exact same product, color, and shot",
+]
+
+def resolve_sort_options(cfg: dict = None) -> dict:
+    """Reads optional sorting filter overrides from shop.json, defaulting to the standard Decision 2 filters."""
+    cfg = cfg or {}
+    policy = str(cfg.get("sort_policy", "same_base_model")).strip().lower()
+    if policy not in MATCH_POLICIES:
+        policy = "same_base_model"
+    try:
+        match_threshold = float(cfg.get("sort_match_threshold", 0.70))
+    except (TypeError, ValueError):
+        match_threshold = 0.70
+    if match_threshold > 1.0:
+        match_threshold /= 100.0
+    try:
+        min_similarity = float(cfg.get("sort_min_similarity", 3.0))
+    except (TypeError, ValueError):
+        min_similarity = 3.0
+    return {
+        "policy": policy,
+        "match_threshold": max(0.0, min(1.0, match_threshold)),
+        "min_similarity": max(0.0, min(4.0, min_similarity)),
+        "same_category_only": bool(cfg.get("sort_same_category_only", False)),
+        "high_detail": bool(cfg.get("sort_high_detail", False)),
+        "include_filenames": bool(cfg.get("sort_include_filenames", True)),
+        "match_hint": str(cfg.get("sort_match_hint", "")).strip()[:280],
+    }
+
+def _extract_retry_delay(err_str: str, fallback: float) -> float:
+    for pattern in (
+        r"retry\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*s",
+        r"retry[_-]?delay[\"']?\s*[:=]\s*[\"']?([0-9]+(?:\.[0-9]+)?)",
+        r"retry\s+after\s+([0-9]+(?:\.[0-9]+)?)",
+    ):
+        m = re.search(pattern, err_str, re.IGNORECASE)
+        if m:
+            return max(1.0, float(m.group(1)) + 1.0)
+    return fallback
+
+def decisions_call(input_blocks: list, questions: dict, max_retries: int = 8):
+    """Calls gemini-decision-2 via the Decisions API (v1beta) with automatic 429 cooldown wait & resume."""
+    client = genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1beta"})
+    if not hasattr(client, "decisions"):
+        raise RuntimeError(
+            "Installed google-genai SDK does not support client.decisions. "
+            "Upgrade with: pip install -U 'google-genai>=3.2'"
+        )
+    for attempt in range(1, max_retries + 1):
+        try:
+            result = client.decisions.create(
+                model=DECISION_MODEL,
+                input=input_blocks,
+                questions=questions,
+            )
+            usage = getattr(result, "usage", None)
+            if usage:
+                log.info(
+                    f"Decision 2 tokens: input={getattr(usage, 'total_input_tokens', 0)}, "
+                    f"output={getattr(usage, 'total_output_tokens', 0)}, "
+                    f"questions={len(questions)}"
+                )
+            return result
+        except Exception as e:
+            err = str(e)
+            is_rate_limit = any(tok in err.lower() for tok in ("429", "resource_exhausted", "rate limit", "quota"))
+            is_transient = "503" in err or "500" in err or "unavailable" in err.lower()
+            if (is_rate_limit or is_transient) and attempt < max_retries:
+                wait = _extract_retry_delay(err, fallback=min(60.0, attempt * 10.0))
+                log.info(f"Decisions API cooldown ({'429' if is_rate_limit else 'transient'}): waiting {wait:.1f}s (attempt {attempt}/{max_retries}) …")
+                time.sleep(wait)
+            else:
+                raise
+    raise RuntimeError("Exhausted Gemini Decisions API retries")
+
+class _UnionFind:
+    def __init__(self, items):
+        self.parent = {x: x for x in items}
+
+    def find(self, x):
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+    def groups(self):
+        buckets = {}
+        for x in self.parent:
+            buckets.setdefault(self.find(x), []).append(x)
+        return list(buckets.values())
+
+def _build_image_input_blocks(
+    indices: list,
+    encoded_images: list,
+    labels: list,
+    resolution: str,
+) -> list:
+    blocks = []
+    for idx in indices:
+        blocks.append({"type": "text", "text": f"Image {idx} ({labels[idx]}):\n"})
+        blocks.append({
+            "type": "image",
+            "data": encoded_images[idx],
+            "mime_type": "image/jpeg",
+            "resolution": resolution,
+        })
+        blocks.append({"type": "text", "text": "\n"})
+    return blocks
+
+def _build_classification_questions(indices: list) -> dict:
+    questions = {}
+    for idx in indices:
+        questions[f"cat_{idx}"] = {
+            "type": "choice",
+            "instructions": f"Classify Image {idx} into its primary product category.",
+            "criteria": PRODUCT_CATEGORIES,
+        }
+        questions[f"shot_{idx}"] = {
+            "type": "choice",
+            "instructions": f"Classify the camera/shot type of Image {idx}.",
+            "criteria": SHOT_TYPES,
+        }
+    return questions
+
+def _build_pair_questions(pairs: list, policy: str, match_hint: str, include_filenames: bool) -> dict:
+    policy_rule = MATCH_POLICIES[policy]
+    extras = []
+    if include_filenames:
+        extras.append("Treat filename, subfolder, and SKU prefixes as helpful clues when visually consistent.")
+    if match_hint:
+        extras.append(f"Additional user rule: {match_hint}")
+    extra_text = (" " + " ".join(extras)) if extras else ""
+
+    questions = {}
+    for a, b in pairs:
+        questions[f"match_{a}_{b}"] = {
+            "type": "noul",
+            "instructions": (
+                f"Under the active policy, are Image {a} and Image {b} the same product? "
+                f"Policy: {policy_rule}{extra_text}"
+            ),
+            "criteria": {
+                "true_description": f"Image {a} and Image {b} match under this policy.",
+                "false_description": f"Image {a} and Image {b} are different products under this policy.",
+            },
+        }
+        questions[f"sim_{a}_{b}"] = {
+            "type": "score",
+            "instructions": f"Rate the visual similarity between Image {a} and Image {b} on the 0–4 scale.",
+            "criteria": SIMILARITY_LEVELS,
+        }
+    return questions
+
+def _parse_classification_answers(answers: dict, indices: list, meta: dict):
+    for idx in indices:
+        cat_ans = answers.get(f"cat_{idx}")
+        shot_ans = answers.get(f"shot_{idx}")
+
+        probs = dict(getattr(cat_ans, "probabilities", {}) or {}) if cat_ans else {}
+        if probs:
+            ranked = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
+            top1_cat, top1_prob = ranked[0]
+            top2_cat, top2_prob = ranked[1] if len(ranked) > 1 else (None, 0.0)
+        else:
+            top1_cat = getattr(cat_ans, "choice", "other") if cat_ans else "other"
+            top1_prob = float(getattr(cat_ans, "confidence", 0.0) or 0.0) if cat_ans else 0.0
+            top2_cat, top2_prob = None, 0.0
+
+        shot_type = getattr(shot_ans, "choice", "other") if shot_ans else "other"
+        meta[idx] = {
+            "primary_cat": top1_cat,
+            "top1_prob": float(top1_prob),
+            "top2_cat": top2_cat,
+            "top2_prob": float(top2_prob),
+            "shot_type": shot_type,
+        }
+
+def _parse_pair_answers(answers: dict, pairs: list, pair_scores: dict):
+    for a, b in pairs:
+        key = (min(a, b), max(a, b))
+        m_ans = answers.get(f"match_{a}_{b}")
+        s_ans = answers.get(f"sim_{a}_{b}")
+        match_prob = float(getattr(m_ans, "noul", 0.0) or 0.0) if m_ans else 0.0
+        sim_score = float(getattr(s_ans, "score", 0.0) or 0.0) if s_ans else 0.0
+        pair_scores[key] = {"match": match_prob, "sim": sim_score}
+
+def _can_link(a: int, b: int, pair_scores: dict, meta: dict, opts: dict) -> bool:
+    key = (min(a, b), max(a, b))
+    score = pair_scores.get(key)
+    if not score:
+        return False
+    if opts["same_category_only"] and meta.get(a, {}).get("primary_cat") != meta.get(b, {}).get("primary_cat"):
+        return False
+    return score["match"] >= opts["match_threshold"] and score["sim"] >= opts["min_similarity"]
+
+def _pick_anchor(member_indices: list, meta: dict) -> int:
+    return min(
+        member_indices,
+        key=lambda idx: (
+            ANCHOR_PRIORITY.get(meta.get(idx, {}).get("shot_type", "other"), 9),
+            -meta.get(idx, {}).get("top1_prob", 0.0),
+            idx,
+        ),
     )
-    parts.append(types.Part.from_text(text=prompt))
 
-    log.info(f"Sending {len(image_paths)} images to Gemini for structural clustering (MEDIUM res)...")
-    error_msg = None
-    med_res = getattr(getattr(types, "MediaResolution", None), "MEDIA_RESOLUTION_MEDIUM", None)
-    low_think = getattr(getattr(types, "ThinkingLevel", None), "LOW", None)
+def _pack_anchor_batches(
+    anchor_pairs: list,
+    max_images: int = SORT_ANCHOR_MAX_IMAGES,
+    max_pairs: int = SORT_ANCHOR_MAX_PAIRS,
+) -> list:
+    batches = []
+    remaining = list(anchor_pairs)
+    while remaining:
+        batch_pairs = []
+        batch_imgs = set()
+        next_remaining = []
+        for a, b in remaining:
+            new_imgs = batch_imgs | {a, b}
+            if len(batch_pairs) < max_pairs and len(new_imgs) <= max_images:
+                batch_pairs.append((a, b))
+                batch_imgs = new_imgs
+            else:
+                next_remaining.append((a, b))
+        if not batch_pairs:
+            # Safety guard: should never happen since max_images >= 2 and max_pairs >= 1
+            pair = next_remaining.pop(0)
+            batches.append((sorted(set(pair)), [pair]))
+        else:
+            batches.append((sorted(batch_imgs), batch_pairs))
+        remaining = next_remaining
+    return batches
+
+def _map_to_bot_category(primary_cat: str) -> str:
+    if primary_cat == "footwear_shoes":
+        return "boots"
+    if primary_cat == "apparel_clothing":
+        return "jersey"
+    return "other"
+
+def _order_group_images(member_indices: list, meta: dict, bot_category: str) -> list:
+    order_map = SHOT_ORDER_BOOTS if bot_category == "boots" else SHOT_ORDER_APPAREL
+    return sorted(
+        member_indices,
+        key=lambda idx: (
+            order_map.get(meta.get(idx, {}).get("shot_type", "other"), 9),
+            idx,
+        ),
+    )
+
+def ai_group_images(image_paths: list, rel_paths: list = None, cfg: dict = None) -> tuple:
+    """
+    Returns (grouped_lists, categories, error_message) using gemini-decision-2:
+    - <= 12 images: single pass classifying every photo + scoring all pairs
+    - > 12 images: 2-stage pipeline (classify in batches of 12, soft top-2 bucketing,
+      within-chunk pair scoring in chunks of 10, cross-chunk anchor scoring up to 10 imgs / 40 pairs)
+    - Union-Find clustering using match threshold, min similarity, and optional same-category-only filter.
+    """
+    n = len(image_paths)
+    if n == 0:
+        return [], [], None
+    if n == 1:
+        return [[image_paths[0]]], [None], None
+
+    opts = resolve_sort_options(cfg)
+    resolution = "medium" if opts["high_detail"] else "low"
+
+    if opts["include_filenames"] and rel_paths and len(rel_paths) == n:
+        labels = [rp.replace("\\", "/") for rp in rel_paths]
+    else:
+        labels = [Path(p).name for p in image_paths]
+
+    log.info(
+        f"Sorting {n} images with {DECISION_MODEL} "
+        f"(policy={opts['policy']}, threshold={opts['match_threshold']:.2f}, "
+        f"min_sim={opts['min_similarity']:.1f}, same_cat={opts['same_category_only']}, "
+        f"res={resolution}, filenames={opts['include_filenames']})"
+    )
 
     try:
-        raw = gemini_call(parts, is_json=True, media_resolution=med_res, thinking_level=low_think)
-        start = raw.find('[')
-        end = raw.rfind(']')
-        if start != -1 and end != -1:
-            raw = raw[start:end+1]
-        structured_groups = json.loads(raw)
-    except Exception as e:
-        log.warning(f"Clustering failed ({type(e).__name__}: {e}).")
-        error_msg = f"AI Grouping Failed: {e}"
-        return [[p] for p in image_paths], [None] * len(image_paths), error_msg
+        # Prepare resized copies capped at 512px on longest side (originals untouched)
+        encoded_images = [
+            base64.b64encode(load_image_bytes(path, max_size=(512, 512))).decode("utf-8")
+            for path in image_paths
+        ]
 
-    result = []
-    categories = []
-    seen_indices = set()
-    for group in structured_groups:
-        ptype = str(group.get("t", "jersey")).lower().strip()
-        if ptype not in ("boots", "jersey", "other"):
-            ptype = "jersey"
+        all_indices = list(range(n))
+        meta = {}
+        pair_scores = {}
 
-        # Safely convert AI outputs
-        front_r = safe_int(group.get("rf"))
-        back_r = safe_int(group.get("rb"))
-        front_p = safe_int(group.get("pf"))
-        back_p = safe_int(group.get("pb"))
-        bottom_p = safe_int(group.get("ps"))
-
-        raw_info = group.get("i", [])
-        raw_close = group.get("pc", [])
-        raw_flat = group.get("fl", [])
-
-        infos = [safe_int(x) for x in (raw_info if isinstance(raw_info, list) else []) if safe_int(x) is not None]
-        closeups = [safe_int(x) for x in (raw_close if isinstance(raw_close, list) else []) if safe_int(x) is not None]
-        flatlays = [safe_int(x) for x in (raw_flat if isinstance(raw_flat, list) else []) if safe_int(x) is not None]
-
-        # Gather all mentioned indices (deduplicated across groups so an image isn't duplicated)
-        all_mentioned = []
-        for idx in [front_r, back_r, front_p, back_p, bottom_p] + infos + closeups + flatlays:
-            if idx is not None and 0 <= idx < len(image_paths) and idx not in seen_indices:
-                all_mentioned.append(idx)
-                seen_indices.add(idx)
-
-        allowed = set(all_mentioned)
-        current_group_paths = []
-        def add_to_group(idx):
-            if idx is not None and idx in allowed and image_paths[idx] not in current_group_paths:
-                current_group_paths.append(image_paths[idx])
-
-        # === THE EXACT SORTING LOGIC REQUESTED ===
-        if ptype == "boots":
-            # BOOTS: 1. Infographic, 2. Front, 3. Back, 4. Bottom
-            if infos: add_to_group(infos[0])
-            add_to_group(front_r)
-            add_to_group(front_p)
-            add_to_group(back_r)
-            add_to_group(back_p)
-            add_to_group(bottom_p)
-            for i in infos[1:]: add_to_group(i)
-            for i in closeups: add_to_group(i)
-            for i in flatlays: add_to_group(i)
-            for i in all_mentioned: add_to_group(i) # catch-all for any stragglers
+        if n <= SORT_SMALL_LIMIT:
+            # Small archive: classify every photo AND compare every pair in one request
+            all_pairs = list(itertools.combinations(all_indices, 2))
+            blocks = _build_image_input_blocks(all_indices, encoded_images, labels, resolution)
+            questions = _build_classification_questions(all_indices)
+            questions.update(_build_pair_questions(all_pairs, opts["policy"], opts["match_hint"], opts["include_filenames"]))
+            res = decisions_call(blocks, questions)
+            _parse_classification_answers(res.answers, all_indices, meta)
+            _parse_pair_answers(res.answers, all_pairs, pair_scores)
         else:
-            # JERSEY: 1. Render Front, 2. Render Back, 3. Photo Front, 4. Photo Back, 5. Closeups, 6. Flatlays (Floor)
-            add_to_group(front_r)
-            add_to_group(back_r)
-            add_to_group(front_p)
-            add_to_group(back_p)
-            for i in closeups: add_to_group(i)
-            for i in flatlays: add_to_group(i)
-            for i in infos: add_to_group(i)
-            for i in all_mentioned: add_to_group(i) # catch-all for any stragglers
+            # Stage 1: Category & shot classification in batches of 12
+            for start in range(0, n, SORT_CLASSIFY_BATCH):
+                batch_idx = all_indices[start:start + SORT_CLASSIFY_BATCH]
+                blocks = _build_image_input_blocks(batch_idx, encoded_images, labels, resolution)
+                questions = _build_classification_questions(batch_idx)
+                res = decisions_call(blocks, questions)
+                _parse_classification_answers(res.answers, batch_idx, meta)
 
-        # Strictly discard anything over MAX_ALBUM_SIZE (10)
-        if current_group_paths:
-            result.append(current_group_paths[:MAX_ALBUM_SIZE])
-            categories.append(ptype)
+            # Soft top-2 bucketing
+            buckets = {}
+            for idx in all_indices:
+                info = meta[idx]
+                primary = info["primary_cat"]
+                buckets.setdefault(primary, []).append(idx)
+                is_uncertain = info["top1_prob"] < SORT_TOP1_CONF_THRESHOLD
+                is_tricky = info["shot_type"] in TRICKY_SHOT_TYPES
+                if (is_uncertain or is_tricky) and info["top2_cat"] and info["top2_prob"] >= SORT_TOP2_PROB_THRESHOLD:
+                    top2 = info["top2_cat"]
+                    if idx not in buckets.setdefault(top2, []):
+                        buckets[top2].append(idx)
 
-    # Failsafe: if the AI forgot any images, put them in their own groups
-    missing = [i for i in range(len(image_paths)) if i not in seen_indices]
-    if missing:
-        for idx in missing:
-            result.append([image_paths[idx]])
-            categories.append(None)
+            # Stage 2: Within-chunk comparisons + cross-chunk anchor comparisons per bucket
+            for cat_name, bucket_indices in buckets.items():
+                if len(bucket_indices) < 2:
+                    continue
 
-    if not result:
-        return [[p] for p in image_paths], [None] * len(image_paths), error_msg
-    return result, categories, error_msg
+                chunks = [
+                    bucket_indices[s:s + SORT_CHUNK_SIZE]
+                    for s in range(0, len(bucket_indices), SORT_CHUNK_SIZE)
+                ]
+                chunk_anchors = []
+
+                for chunk in chunks:
+                    unseen_pairs = [
+                        (a, b)
+                        for a, b in itertools.combinations(chunk, 2)
+                        if (min(a, b), max(a, b)) not in pair_scores
+                    ]
+                    if unseen_pairs:
+                        blocks = _build_image_input_blocks(chunk, encoded_images, labels, resolution)
+                        questions = _build_pair_questions(
+                            unseen_pairs, opts["policy"], opts["match_hint"], opts["include_filenames"]
+                        )
+                        res = decisions_call(blocks, questions)
+                        _parse_pair_answers(res.answers, unseen_pairs, pair_scores)
+
+                    # Provisional grouping inside this chunk to pick one anchor per group
+                    chunk_uf = _UnionFind(chunk)
+                    for a, b in itertools.combinations(chunk, 2):
+                        if _can_link(a, b, pair_scores, meta, opts):
+                            chunk_uf.union(a, b)
+                    anchors = [_pick_anchor(member, meta) for member in chunk_uf.groups()]
+                    chunk_anchors.append(anchors)
+
+                # Cross-chunk anchor comparisons (up to 10 images and 40 pairs per batch)
+                if len(chunk_anchors) > 1:
+                    anchor_pairs = []
+                    seen_anchor_pairs = set()
+                    for ci in range(len(chunk_anchors)):
+                        for cj in range(ci + 1, len(chunk_anchors)):
+                            for a in chunk_anchors[ci]:
+                                for b in chunk_anchors[cj]:
+                                    if a == b:
+                                        continue
+                                    key = (min(a, b), max(a, b))
+                                    if key in pair_scores or key in seen_anchor_pairs:
+                                        continue
+                                    seen_anchor_pairs.add(key)
+                                    anchor_pairs.append(key)
+
+                    for batch_imgs, batch_pairs in _pack_anchor_batches(anchor_pairs):
+                        blocks = _build_image_input_blocks(batch_imgs, encoded_images, labels, resolution)
+                        questions = _build_pair_questions(
+                            batch_pairs, opts["policy"], opts["match_hint"], opts["include_filenames"]
+                        )
+                        res = decisions_call(blocks, questions)
+                        _parse_pair_answers(res.answers, batch_pairs, pair_scores)
+
+        # Union-Find clustering on all stored pair scores
+        uf = _UnionFind(all_indices)
+        for (a, b) in pair_scores:
+            if _can_link(a, b, pair_scores, meta, opts):
+                uf.union(a, b)
+
+        raw_groups = sorted(uf.groups(), key=lambda g: min(g))
+        result = []
+        categories = []
+        for member in raw_groups:
+            cat_counts = {}
+            for idx in member:
+                c = meta.get(idx, {}).get("primary_cat", "other")
+                cat_counts[c] = cat_counts.get(c, 0) + 1
+            dominant_cat = max(cat_counts, key=cat_counts.get)
+            bot_cat = _map_to_bot_category(dominant_cat)
+            ordered = _order_group_images(member, meta, bot_cat)
+            result.append([image_paths[idx] for idx in ordered[:MAX_ALBUM_SIZE]])
+            categories.append(bot_cat)
+
+        log.info(f"Decision 2 sorted {n} images into {len(result)} product group(s) ({len(pair_scores)} pairs scored).")
+        return result, categories, None
+
+    except Exception as e:
+        log.exception(f"Decision 2 sorting failed ({type(e).__name__}: {e}).")
+        return [[p] for p in image_paths], [None] * n, f"AI Grouping Failed: {e}"
 
 def detect_product_category(image_paths: list) -> str:
-    parts = []
-    for path in image_paths[:2]:
-        parts.append(types.Part.from_bytes(data=load_image_bytes(path, max_size=(384, 384)), mime_type="image/jpeg"))
-    parts.append(types.Part.from_text(text='Reply with one word: "jersey", "boots", or "other".'))
-    low_res = getattr(getattr(types, "MediaResolution", None), "MEDIA_RESOLUTION_LOW", None)
-    min_think = getattr(getattr(types, "ThinkingLevel", None), "MINIMAL", None)
     try:
-        raw = gemini_call(parts, media_resolution=low_res, thinking_level=min_think).strip().lower()
-        raw = re.sub(r'[^a-z]', '', raw)
-        if raw in ("jersey", "boots", "other"):
-            return raw
+        sample = image_paths[:2]
+        encoded = [
+            base64.b64encode(load_image_bytes(path, max_size=(512, 512))).decode("utf-8")
+            for path in sample
+        ]
+        blocks = _build_image_input_blocks(
+            list(range(len(sample))), encoded, [Path(p).name for p in sample], "low"
+        )
+        questions = {
+            "category": {
+                "type": "choice",
+                "instructions": "Which product category best matches these images?",
+                "criteria": {
+                    "jersey": "Shirts, kits, tracksuits, jackets, or sportswear apparel.",
+                    "boots":  "Football boots, cleats, sneakers, or footwear.",
+                    "other":  "Accessories, bags, gloves, or anything else.",
+                },
+            }
+        }
+        res = decisions_call(blocks, questions)
+        choice = getattr(res.answers.get("category"), "choice", "jersey")
+        if choice in ("jersey", "boots", "other"):
+            return choice
     except Exception as e:
         log.warning(f"Category detection failed: {e}")
     return "jersey"
@@ -507,8 +873,8 @@ async def post_album_to_channel(bot, image_paths: list, caption: str):
         for fobj in files.values():
             fobj.close()
 
-def extract_all_images(zip_path: str, dest_dir: str) -> list:
-    paths = []
+def extract_all_images(zip_path: str, dest_dir: str, return_rel_paths: bool = False):
+    items = []
     with zipfile.ZipFile(zip_path) as zf:
         for i, name in enumerate(sorted(zf.namelist())):
             if "__MACOSX" in name or name.startswith(".") or "/." in name: continue
@@ -517,8 +883,12 @@ def extract_all_images(zip_path: str, dest_dir: str) -> list:
             out = os.path.join(dest_dir, f"{i:04d}_{p.name}")
             with zf.open(name) as src, open(out, "wb") as dst:
                 dst.write(src.read())
-            paths.append(out)
-    return sorted(paths)
+            items.append((out, name))
+    items.sort(key=lambda x: x[0])
+    paths = [x[0] for x in items]
+    if return_rel_paths:
+        return paths, [x[1] for x in items]
+    return paths
 
 def is_allowed(user_id: int) -> bool:
     if not ALLOWED_USERS or ALLOWED_USERS == {''}: return True
@@ -594,9 +964,9 @@ async def handle_zip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         await status_msg.edit_text(f"🤖 Analyzing photos and grouping...", parse_mode=ParseMode.MARKDOWN)
 
-        all_images = extract_all_images(zip_path, tmpdir)
+        all_images, rel_paths = extract_all_images(zip_path, tmpdir, return_rel_paths=True)
         loop = asyncio.get_running_loop()
-        groups, categories, ai_error = await loop.run_in_executor(None, ai_group_images, all_images)
+        groups, categories, ai_error = await loop.run_in_executor(None, ai_group_images, all_images, rel_paths, cfg)
 
         if ai_error:
             await update.message.reply_text(f"⚠️ **AI Grouping Notice:**\n`{ai_error}`", parse_mode=ParseMode.MARKDOWN)

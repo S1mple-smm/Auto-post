@@ -1,5 +1,5 @@
 python-telegram-bot==21.5
-google-genai
+google-genai>=3.2
 Pillow
 aiohttp
 telethon
