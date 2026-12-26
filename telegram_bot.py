@@ -808,6 +808,11 @@ async def post_album_to_channel(bot, image_paths: list, caption: str):
     base = f"https://api.telegram.org/bot{BOT_TOKEN}"
     mime_map = {".png": "image/png", ".webp": "image/webp"}
 
+    if not image_paths:
+        return False, "Cannot post an empty image group."
+    if len(image_paths) > MAX_ALBUM_SIZE:
+        return False, f"Telegram albums support at most {MAX_ALBUM_SIZE} images."
+
     safe_caption = ""
     if caption:
         raw_cap = caption
@@ -1083,19 +1088,13 @@ async def handle_template_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
 
                 caption = await loop.run_in_executor(None, generate_description, images, cfg, tmpl_text, category)
 
-                ok_all, post_errors = True, []
-                for chunk_start in range(0, len(images), MAX_ALBUM_SIZE):
-                    chunk = images[chunk_start:chunk_start + MAX_ALBUM_SIZE]
-                    ok, err_msg = await post_album_to_channel(ctx.bot, chunk, caption if chunk_start == 0 else "")
-                    ok_all = ok_all and ok
-                    if not ok: post_errors.append(err_msg)
-                    await asyncio.sleep(2)
-
-                if ok_all:
+                ok, err_msg = await post_album_to_channel(ctx.bot, images, caption)
+                await asyncio.sleep(2)
+                if ok:
                     posted += 1
                 else:
                     failed += 1
-                    error_details.append(f"Product {i}: " + "; ".join(post_errors))
+                    error_details.append(f"Product {i}: {err_msg}")
 
                 if i < total: await asyncio.sleep(12)
             except Exception as e:
