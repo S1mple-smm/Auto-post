@@ -51,8 +51,25 @@ ALLOWED_USERS  = set(os.getenv("ALLOWED_USER_IDS", "").split(","))
 SHOP_CONFIG_FILE = "shop.json"
 SUPPORTED_EXT    = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_ALBUM_SIZE   = 10
-GEMINI_RPM       = 15
-GEMINI_RPD       = 500
+
+# Actual model rate limits (from Google AI Studio quota dashboard)
+MODEL_RATE_LIMITS = {
+    "gemini-4-hydrogen":     {"rpm": 5,   "tpm": 250_000, "rpd": 20},
+    "gemini-3.8-flash":      {"rpm": 5,   "tpm": 250_000, "rpd": 20},
+    "gemini-3.5-flash-lite": {"rpm": 15,  "tpm": 250_000, "rpd": 500},
+    "gemini-3.1-flash-lite": {"rpm": 15,  "tpm": 250_000, "rpd": 500},
+    "gemini-decision-2":     {"rpm": 200, "tpm": 50_000,  "rpd": 10_000},
+    "gemini-helium":         {"rpm": 5,   "tpm": 250_000, "rpd": 20},
+}
+
+GEMINI_RPM       = int(os.getenv("GEMINI_RPM", MODEL_RATE_LIMITS["gemini-3.5-flash-lite"]["rpm"]))
+GEMINI_TPM       = int(os.getenv("GEMINI_TPM", MODEL_RATE_LIMITS["gemini-3.5-flash-lite"]["tpm"]))
+GEMINI_RPD       = int(os.getenv("GEMINI_RPD", MODEL_RATE_LIMITS["gemini-3.5-flash-lite"]["rpd"]))
+
+DECISION_RPM     = int(os.getenv("DECISION_RPM", MODEL_RATE_LIMITS["gemini-decision-2"]["rpm"]))
+DECISION_TPM     = int(os.getenv("DECISION_TPM", MODEL_RATE_LIMITS["gemini-decision-2"]["tpm"]))
+DECISION_RPD     = int(os.getenv("DECISION_RPD", MODEL_RATE_LIMITS["gemini-decision-2"]["rpd"]))
+DECISION_MIN_INTERVAL = float(os.getenv("DECISION_MIN_INTERVAL", "1.0"))
 
 # Initialize Telethon client (MTProto for >20MB downloads)
 telethon_client = TelegramClient("bot_session", API_ID, API_HASH)
@@ -303,15 +320,83 @@ def _extract_retry_delay(err_str: str, fallback: float) -> float:
             return max(1.0, float(m.group(1)) + 1.0)
     return fallback
 
+class TokenRateLimiter:
+    """Rolling 60s RPM + TPM limiter for Decisions API calls (prevents bursting large ZIPs into 429s)."""
+    def __init__(self, rpm: int, tpm: int, min_interval: float = 0.0):
+        self.rpm = max(1, rpm)
+        self.tpm = max(0, tpm)
+        self.min_interval = max(0.0, min_interval)
+        self.req_log = []      # list of timestamps
+        self.tok_log = []      # list of (timestamp, token_count)
+        self.last_call = 0.0
+        self.cooldown_until = 0.0
+
+    def _prune(self, now: float):
+        self.req_log = [t for t in self.req_log if now - t < 60.0]
+        self.tok_log = [(t, tok) for t, tok in self.tok_log if now - t < 60.0]
+
+    def estimate_tokens(self, input_blocks: list, questions: dict) -> int:
+        image_count = sum(1 for b in input_blocks if isinstance(b, dict) and b.get("type") == "image")
+        return image_count * 260 + len(questions) * 120
+
+    def wait_if_needed(self, estimated_tokens: int = 0):
+        while True:
+            now = time.time()
+            self._prune(now)
+
+            wait = 0.0
+            if now < self.cooldown_until:
+                wait = max(wait, self.cooldown_until - now)
+
+            if self.min_interval > 0 and self.last_call > 0:
+                since_last = now - self.last_call
+                if since_last < self.min_interval:
+                    wait = max(wait, self.min_interval - since_last)
+
+            if len(self.req_log) >= self.rpm:
+                wait = max(wait, 60.0 - (now - self.req_log[0]) + 1.0)
+
+            if self.tpm > 0 and self.tok_log:
+                used_tokens = sum(tok for _, tok in self.tok_log)
+                if used_tokens + estimated_tokens > self.tpm:
+                    wait = max(wait, 60.0 - (now - self.tok_log[0][0]) + 1.0)
+
+            if wait <= 0:
+                now = time.time()
+                self.req_log.append(now)
+                self.last_call = now
+                return
+
+            log.info(f"Decisions rate limiter: waiting {wait:.1f}s (RPM={len(self.req_log)}/{self.rpm}, TPM={sum(tok for _, tok in self.tok_log)}/{self.tpm}) …")
+            time.sleep(wait)
+
+    def record_usage(self, total_tokens: int):
+        if total_tokens > 0:
+            self.tok_log.append((time.time(), int(total_tokens)))
+
+    def record_429(self, wait_seconds: float):
+        self.cooldown_until = max(self.cooldown_until, time.time() + max(1.0, wait_seconds))
+
+decision_limiter = TokenRateLimiter(DECISION_RPM, DECISION_TPM, DECISION_MIN_INTERVAL)
+_decision_client = None
+
+def _get_decision_client():
+    global _decision_client
+    if _decision_client is None:
+        _decision_client = genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1beta"})
+    return _decision_client
+
 def decisions_call(input_blocks: list, questions: dict, max_retries: int = 8):
-    """Calls gemini-decision-2 via the Decisions API (v1beta) with automatic 429 cooldown wait & resume."""
-    client = genai.Client(api_key=GEMINI_KEY, http_options={"api_version": "v1beta"})
+    """Calls gemini-decision-2 via the Decisions API (v1beta) with TPM/RPM pacing & 429 cooldown wait."""
+    client = _get_decision_client()
     if not hasattr(client, "decisions"):
         raise RuntimeError(
             "Installed google-genai SDK does not support client.decisions. "
             "Upgrade with: pip install -U 'google-genai>=3.2'"
         )
+    est_tokens = decision_limiter.estimate_tokens(input_blocks, questions)
     for attempt in range(1, max_retries + 1):
+        decision_limiter.wait_if_needed(estimated_tokens=est_tokens)
         try:
             result = client.decisions.create(
                 model=DECISION_MODEL,
@@ -320,11 +405,15 @@ def decisions_call(input_blocks: list, questions: dict, max_retries: int = 8):
             )
             usage = getattr(result, "usage", None)
             if usage:
+                in_tok = int(getattr(usage, "total_input_tokens", 0) or 0)
+                out_tok = int(getattr(usage, "total_output_tokens", 0) or 0)
+                decision_limiter.record_usage(in_tok + out_tok)
                 log.info(
-                    f"Decision 2 tokens: input={getattr(usage, 'total_input_tokens', 0)}, "
-                    f"output={getattr(usage, 'total_output_tokens', 0)}, "
+                    f"Decision 2 tokens: input={in_tok}, output={out_tok}, "
                     f"questions={len(questions)}"
                 )
+            else:
+                decision_limiter.record_usage(est_tokens)
             return result
         except Exception as e:
             err = str(e)
@@ -332,6 +421,8 @@ def decisions_call(input_blocks: list, questions: dict, max_retries: int = 8):
             is_transient = "503" in err or "500" in err or "unavailable" in err.lower()
             if (is_rate_limit or is_transient) and attempt < max_retries:
                 wait = _extract_retry_delay(err, fallback=min(60.0, attempt * 10.0))
+                if is_rate_limit:
+                    decision_limiter.record_429(wait)
                 log.info(f"Decisions API cooldown ({'429' if is_rate_limit else 'transient'}): waiting {wait:.1f}s (attempt {attempt}/{max_retries}) …")
                 time.sleep(wait)
             else:
