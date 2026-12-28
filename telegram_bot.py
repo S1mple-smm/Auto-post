@@ -662,6 +662,12 @@ def ai_group_images(image_paths: list, rel_paths: list = None, cfg: dict = None)
             dominant_cat = max(cat_counts, key=cat_counts.get)
             bot_cat = _map_to_bot_category(dominant_cat)
             ordered = _order_group_images(member, meta, bot_cat)
+            if len(ordered) > MAX_ALBUM_SIZE:
+                skipped = len(ordered) - MAX_ALBUM_SIZE
+                log.warning(
+                    f"Group has {len(ordered)} images, exceeding limit ({MAX_ALBUM_SIZE}); "
+                    f"skipping {skipped} excess image(s)."
+                )
             result.append([image_paths[idx] for idx in ordered[:MAX_ALBUM_SIZE]])
             categories.append(bot_cat)
 
@@ -811,7 +817,12 @@ async def post_album_to_channel(bot, image_paths: list, caption: str):
     if not image_paths:
         return False, "Cannot post an empty image group."
     if len(image_paths) > MAX_ALBUM_SIZE:
-        return False, f"Telegram albums support at most {MAX_ALBUM_SIZE} images."
+        skipped = len(image_paths) - MAX_ALBUM_SIZE
+        log.warning(
+            f"Album has {len(image_paths)} images, exceeding Telegram's {MAX_ALBUM_SIZE}-image limit; "
+            f"skipping {skipped} excess image(s)."
+        )
+        image_paths = image_paths[:MAX_ALBUM_SIZE]
 
     safe_caption = ""
     if caption:
